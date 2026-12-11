@@ -679,11 +679,17 @@ class ModelTest(unittest.TestCase):
         with lock_ctx, time_ctx, dialect_patch_ctx, dispatch_patch_ctx:
             yield
 
-    def _generate_sql(self, expression: exp.Expr) -> str:
-        """Generates SQL for the testing engine, rendering CURRENT_* at `execution_time` when set."""
+    def _generate_sql(self, expression: exp.Expr, copy: bool = True) -> str:
+        """Generates SQL for the testing engine, rendering CURRENT_* at `execution_time` when set.
+
+        Args:
+            expression: The expression to generate SQL for.
+            copy: Whether to copy the expression first. Generating SQL can mutate the expression,
+                so only pass False for an expression that is not used afterwards.
+        """
         return self._generator_class(
             dialect=self._test_adapter_dialect, pretty=self.engine_adapter._pretty_sql
-        ).generate(expression)
+        ).generate(expression, copy=copy)
 
     def _execute(self, query: exp.Query | str) -> pd.DataFrame:
         """Executes the given query using the testing engine adapter and returns a DataFrame."""
@@ -747,24 +753,27 @@ class SqlModelTest(ModelTest):
 
                 cte_query = exp.select(*_projection_identifiers(cte_query)).from_(cte_name)
                 for alias, cte in ctes.items():
-                    cte_query = cte_query.with_(alias, cte.this, recursive=recursive)
+                    # Copy each CTE once instead of copying the growing query for every CTE
+                    cte_query = cte_query.with_(
+                        alias, cte.this.copy(), recursive=recursive, copy=False
+                    )
+                columns = cte_query.named_selects
 
                 with self._concurrent_render_context():
                     # Similar to the model's query, we render the CTE query under the locked context
                     # so that the execution (fetchdf) can continue concurrently between the threads
-                    sql = self._generate_sql(cte_query)
+                    sql = self._generate_sql(cte_query, copy=False)
 
                 actual = self._execute(sql)
-                expected = self._create_df(values, columns=cte_query.named_selects, partial=partial)
+                expected = self._create_df(values, columns=columns, partial=partial)
 
                 self.assert_equal(expected, actual, sort=sort, partial=partial)
 
     def runTest(self) -> None:
         with self._concurrent_render_context():
-            # Render the model's query and generate the SQL under the locked context so that
+            # Render the model's query under the locked context so that
             # execution (fetchdf) can continue concurrently between the threads
             query = self._render_model_query()
-            sql = self._generate_sql(query)
 
         with_clause = query.args.get("with_")
 
@@ -781,6 +790,10 @@ class SqlModelTest(ModelTest):
         if values is not None:
             partial = values.get("partial")
             sort = query.args.get("order") is None
+
+            with self._concurrent_render_context():
+                # The rendered query is not used afterwards, so it is not copied
+                sql = self._generate_sql(query, copy=False)
 
             actual = self._execute(sql)
             expected = self._create_df(values, columns=self.model.columns_to_types, partial=partial)

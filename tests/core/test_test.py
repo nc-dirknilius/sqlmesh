@@ -37,7 +37,7 @@ from sqlmesh.core.model.common import ParsableSql
 from sqlmesh.core.test.definition import ModelTest, PythonModelTest, SqlModelTest
 from sqlmesh.core.test.result import ModelTextTestResult
 from sqlmesh.core.test.context import TestExecutionContext
-from sqlmesh.utils import Verbosity
+from sqlmesh.utils import UniqueKeyDict, Verbosity
 from sqlmesh.utils.errors import ConfigError, SQLMeshError, TestError
 from sqlmesh.utils.windows import IS_WINDOWS
 from sqlmesh.utils.yaml import dump as dump_yaml
@@ -216,6 +216,83 @@ test_foo:
             context=sushi_context,
         ).run()
     )
+
+
+def _create_two_ctes_test(model: SqlModel, outputs: str) -> SqlModelTest:
+    body = load_yaml(
+        f"""
+test_foo:
+  model: sushi.foo
+  schema: test_schema
+  inputs:
+    raw:
+      - id: 1
+  outputs:
+{outputs}
+"""
+    )
+    return SqlModelTest(
+        body=body["test_foo"],
+        test_name="test_foo",
+        model=model,
+        models=UniqueKeyDict("models", {model.fqn: model}),
+        engine_adapter=DuckDBConnectionConfig().create_engine_adapter(
+            register_comments_override=False
+        ),
+        default_catalog="memory",
+    )
+
+
+def test_ctes_and_query_sql(full_model_with_two_ctes: SqlModel, mocker: MockerFixture) -> None:
+    test = _create_two_ctes_test(
+        full_model_with_two_ctes,
+        outputs="""
+    ctes:
+      source:
+        - id: 1
+      renamed:
+        - fid: 1
+    query:
+      - fid: 1
+""",
+    )
+    rendered_query = full_model_with_two_ctes.render_query_or_raise().sql()
+    execute = mocker.spy(test, "_execute")
+
+    _check_successful_or_raise(test.run())
+
+    ctes = (
+        'WITH "source" AS (SELECT "id" FROM "memory"."test_schema"."raw" AS "raw" /* raw */), '
+        '"renamed" AS (SELECT "id" AS "fid" FROM "source" AS "source")'
+    )
+    assert [call.args[0] for call in execute.call_args_list] == [
+        f'{ctes} SELECT "id" FROM "source"',
+        f'{ctes} SELECT "fid" FROM "renamed"',
+        f'{ctes} SELECT "fid" AS "fid" FROM "renamed" AS "renamed"',
+    ]
+    # Generating the SQL of the test doesn't modify the model's query.
+    assert full_model_with_two_ctes.render_query_or_raise().sql() == rendered_query
+
+
+def test_ctes_only_does_not_generate_query_sql(
+    full_model_with_two_ctes: SqlModel, mocker: MockerFixture
+) -> None:
+    test = _create_two_ctes_test(
+        full_model_with_two_ctes,
+        outputs="""
+    ctes:
+      source:
+        - id: 1
+      renamed:
+        - fid: 1
+""",
+    )
+    generate_sql = mocker.spy(test, "_generate_sql")
+
+    _check_successful_or_raise(test.run())
+
+    # One query per CTE, and none for the model's query, which the test doesn't check.
+    assert generate_sql.call_count == 2
 
 
 def test_with_rows(sushi_context: Context, full_model_with_single_cte: SqlModel) -> None:
