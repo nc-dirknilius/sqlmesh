@@ -477,6 +477,8 @@ $ sqlmesh test models/full_model.sql tests/test_full_model.yaml
 
 An argument that is neither a known model file nor a known test file is an error, so a mistyped or stale path fails instead of quietly running no tests. A model that simply has no tests is not an error.
 
+When every argument is a test file or a `file.yaml::test_name` selector, `sqlmesh test` only loads the models that the selected tests target or use as inputs, and their upstream models, so that running a few tests of a large project doesn't load the whole project. It finds these models in the [project index](../guides/configuration.md#project-index): the first such run, and any run whose index is out of date, reads all model files and writes the index, but still only validates the models of the selected tests. Other arguments, `--select-model`, or no arguments load the whole project.
+
 You can pass `--local` to run tests without loading state from the configured state connection:
 
 ``` bash

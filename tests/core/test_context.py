@@ -47,6 +47,7 @@ from sqlmesh.core.model import load_sql_based_model, model, SqlModel, Model, upd
 from sqlmesh.core.model.common import ParsableSql
 from sqlmesh.core.model.cache import OptimizedQueryCache
 from sqlmesh.core.snapshot import SnapshotChangeCategory
+from sqlmesh.core.test import ModelTest
 from sqlmesh.core.renderer import render_statements
 from sqlmesh.core.model.kind import ModelKindName
 from sqlmesh.core.state_sync.cache import CachingStateSync
@@ -477,6 +478,150 @@ def test_render_loads_new_target_after_scoped_render(tmp_path: pathlib.Path) -> 
     # A target already within the loaded scope reuses it instead of reloading.
     with patch.object(ctx, "load", side_effect=AssertionError("unexpected reload")):
         ctx.render("b")
+
+
+def _create_project_with_tests(tmp_path: pathlib.Path) -> Config:
+    """Creates models a <- b <- c and an unrelated model d, with tests of b and c."""
+    for name, query in {
+        "a": "SELECT 1 AS col",
+        "b": "SELECT col FROM a",
+        "c": "SELECT col FROM b",
+        "d": "SELECT 2 AS col",
+    }.items():
+        create_temp_file(
+            tmp_path, pathlib.Path("models", f"{name}.sql"), f"MODEL(name {name}); {query};"
+        )
+
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("tests", "test_b.yaml"),
+        """
+test_b:
+  model: b
+  inputs:
+    a:
+      - col: 1
+  outputs:
+    query:
+      - col: 1
+
+# d is not upstream of b, but its fixture takes its columns from the model
+test_b_with_unrelated_input:
+  model: b
+  inputs:
+    a:
+      - col: 1
+    d:
+      rows: []
+  outputs:
+    query:
+      - col: 1
+""",
+    )
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("tests", "test_c.yaml"),
+        """
+test_c:
+  model: c
+  inputs:
+    b:
+      - col: 3
+  outputs:
+    query:
+      - col: 3
+""",
+    )
+    config = Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
+
+    # Populate the persistent model path/dependency index.
+    Context(config=config, paths=tmp_path, load=False).load(use_project_index=True)
+
+    return config
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "selector, expected_models, expected_tests",
+    [
+        ("test_b.yaml", {"a", "b", "d"}, ["test_b", "test_b_with_unrelated_input"]),
+        ("test_b.yaml::test_b", {"a", "b"}, ["test_b"]),
+        (
+            "test_b.yaml::test_b_with_unrelated_input",
+            {"a", "b", "d"},
+            ["test_b_with_unrelated_input"],
+        ),
+        ("test_c.yaml", {"a", "b", "c"}, ["test_c"]),
+    ],
+)
+def test_load_for_tests_loads_only_the_models_of_the_tests(
+    tmp_path: pathlib.Path, selector: str, expected_models: t.Set[str], expected_tests: t.List[str]
+) -> None:
+    config = _create_project_with_tests(tmp_path)
+    selector = str(tmp_path / "tests" / selector)
+
+    context = Context(config=config, paths=tmp_path, load=False)
+    loader = t.cast(SqlMeshLoader, context._loaders[0])
+    with patch.object(
+        loader, "_load_sql_models", wraps=loader._load_sql_models
+    ) as load_sql_models_mock:
+        context.load_for_tests([selector])
+
+    selected_paths = load_sql_models_mock.call_args.kwargs["selected_paths"]
+    assert {path.name for path in selected_paths} == {f"{name}.sql" for name in expected_models}
+    assert {model.name for model in context.models.values()} == expected_models
+
+    # The tests give the same results as with the whole project loaded.
+    result = context.test(tests=[selector])
+    full_result = Context(config=config, paths=tmp_path).test(tests=[selector])
+    assert result.wasSuccessful()
+    assert full_result.wasSuccessful()
+    assert [t.cast(ModelTest, test).test_name for test in result.successes] == expected_tests
+    assert [t.cast(ModelTest, test).test_name for test in full_result.successes] == expected_tests
+
+
+@pytest.mark.parametrize(
+    "selectors",
+    [
+        None,
+        [],
+        ["models/b.sql"],
+        ["tests/test_b.yaml", "models/c.sql"],
+        ["tests/test_missing.yaml"],
+        ["tests/test_b.yaml::test_missing"],
+        ["models/test_b.yaml"],
+    ],
+)
+def test_load_for_tests_loads_the_whole_project(
+    tmp_path: pathlib.Path, selectors: t.Optional[t.List[str]]
+) -> None:
+    config = _create_project_with_tests(tmp_path)
+
+    context = Context(config=config, paths=tmp_path, load=False)
+    context.load_for_tests(
+        [str(tmp_path / selector) for selector in selectors] if selectors is not None else None
+    )
+
+    assert {model.name for model in context.models.values()} == {"a", "b", "c", "d"}
+
+
+@pytest.mark.slow
+def test_load_for_tests_loads_all_models_with_a_stale_index(tmp_path: pathlib.Path) -> None:
+    config = _create_project_with_tests(tmp_path)
+    # A new model file makes the index stale.
+    create_temp_file(tmp_path, pathlib.Path("models", "e.sql"), "MODEL(name e); SELECT 3 AS col;")
+    selector = str(tmp_path / "tests" / "test_b.yaml")
+
+    context = Context(config=config, paths=tmp_path, load=False)
+    loader = t.cast(SqlMeshLoader, context._loaders[0])
+    with patch.object(
+        loader, "_load_sql_models", wraps=loader._load_sql_models
+    ) as load_sql_models_mock:
+        context.load_for_tests([selector])
+
+    assert load_sql_models_mock.call_args.kwargs["selected_paths"] is None
+    assert {model.name for model in context.models.values()} == {"a", "b", "c", "d", "e"}
+    assert context.test(tests=[selector]).wasSuccessful()
 
 
 @pytest.mark.slow

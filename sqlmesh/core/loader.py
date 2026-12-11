@@ -454,6 +454,17 @@ class Loader(abc.ABC):
         """Loads YAML-based model tests"""
         return []
 
+    def load_model_test_file(self, path: Path) -> t.Optional[t.List[ModelTestMetadata]]:
+        """Loads the YAML-based model tests of a single file.
+
+        Args:
+            path: The path of the test file.
+
+        Returns:
+            The tests in the file, or None if it is not one of the test files `load_model_tests` loads.
+        """
+        return None
+
     def _glob_paths(
         self,
         path: Path,
@@ -1082,15 +1093,35 @@ class SqlMeshLoader(Loader):
             search_path.glob("**/test*.yaml"),
             search_path.glob("**/test*.yml"),
         ):
-            if any(
-                yaml_file.match(ignore_pattern)
-                for ignore_pattern in self.config.ignore_patterns or []
-            ):
+            if self._is_ignored_model_test_file(yaml_file):
                 continue
 
             test_meta_list.extend(self._load_model_test_file(yaml_file).values())
 
         return test_meta_list
+
+    def load_model_test_file(self, path: Path) -> t.Optional[t.List[ModelTestMetadata]]:
+        search_path = Path(self.config_path) / c.TESTS
+        try:
+            relative_path = Path(os.path.abspath(path)).relative_to(os.path.abspath(search_path))
+        except ValueError:
+            return None
+
+        # The same path the glob in `load_model_tests` produces, so the tests are identical
+        yaml_file = search_path / relative_path
+        if (
+            not (yaml_file.match("test*.yaml") or yaml_file.match("test*.yml"))
+            or not yaml_file.is_file()
+            or self._is_ignored_model_test_file(yaml_file)
+        ):
+            return None
+
+        return list(self._load_model_test_file(yaml_file).values())
+
+    def _is_ignored_model_test_file(self, path: Path) -> bool:
+        return any(
+            path.match(ignore_pattern) for ignore_pattern in self.config.ignore_patterns or []
+        )
 
     class _Cache(CacheBase):
         def __init__(self, loader: SqlMeshLoader, config_path: Path):

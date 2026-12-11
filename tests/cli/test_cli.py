@@ -3186,6 +3186,66 @@ test_failing_full_model:
     assert "Failed tests (1):" in result.output
 
 
+def test_test_test_files_load_only_their_models(runner: CliRunner, tmp_path: Path, mocker) -> None:
+    create_example_project(tmp_path)
+    (tmp_path / "models" / "unrelated_model.sql").write_text(
+        "MODEL (name sqlmesh_example.unrelated_model); SELECT 1 AS col"
+    )
+    test_file = str(tmp_path / "tests" / "test_full_model.yaml")
+    load_for_tests = mocker.spy(Context, "load_for_tests")
+
+    # The first run loads all model files and writes the project index.
+    for _ in range(2):
+        result = runner.invoke(
+            cli, ["--log-file-dir", str(tmp_path), "--paths", str(tmp_path), "test", test_file]
+        )
+        assert result.exit_code == 0, f"Test failed: {result.output}\nException: {result.exception}"
+        assert "Successfully Ran 1 test" in " ".join(result.output.split())
+
+    assert {model.name for model in load_for_tests.spy_return.models.values()} == {
+        "sqlmesh_example.full_model",
+        "sqlmesh_example.incremental_model",
+        "sqlmesh_example.seed_model",
+    }
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["models/full_model.sql"],
+        ["--select-model", "sqlmesh_example.full_model", "tests/test_full_model.yaml"],
+    ],
+)
+def test_test_other_selectors_load_the_whole_project(
+    runner: CliRunner, tmp_path: Path, mocker, args: t.List[str]
+) -> None:
+    create_example_project(tmp_path)
+    (tmp_path / "models" / "unrelated_model.sql").write_text(
+        "MODEL (name sqlmesh_example.unrelated_model); SELECT 1 AS col"
+    )
+    load_for_tests = mocker.spy(Context, "load_for_tests")
+
+    for _ in range(2):
+        result = runner.invoke(
+            cli,
+            [
+                "--log-file-dir",
+                str(tmp_path),
+                "--paths",
+                str(tmp_path),
+                "test",
+                *(str(tmp_path / arg) if arg.endswith((".sql", ".yaml")) else arg for arg in args),
+            ],
+        )
+        assert result.exit_code == 0, f"Test failed: {result.output}\nException: {result.exception}"
+        assert "Successfully Ran 1 test" in " ".join(result.output.split())
+
+    assert "sqlmesh_example.unrelated_model" in {
+        model.name for model in load_for_tests.spy_return.models.values()
+    }
+
+
 def test_test_local_runs_project_unit_tests(runner: CliRunner, tmp_path: Path, mocker) -> None:
     """A real unit test from the project's YAML runs under `--local` without touching state."""
     create_example_project(tmp_path)

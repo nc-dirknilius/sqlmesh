@@ -334,6 +334,8 @@ The cache directory is automatically created if it doesn't exist. You can clear 
 
 The `--use-project-index` option on the `lint` and `render` commands maintains a persistent model dependency index in the cache directory. Each project writes a file named `<project>_<hash>_model_index.json`. The option can be enabled by default for each command with `linter.use_project_index` or `render.use_project_index`, respectively.
 
+The `test` command always uses the index when it only runs selected test files, see [Testing using the CLI](../concepts/tests.md#testing-using-the-cli).
+
 A full project load with the option enabled creates or refreshes the index. SQLMesh invalidates it when relevant configuration, gateway, macro, audit, or signal metadata changes, or when the set of model files changes. If the index is missing, invalid, or stale, SQLMesh safely falls back to a full project load and rebuilds it.
 
 For operations targeting selected models, the index allows SQLMesh to load only those models and their upstream dependencies.

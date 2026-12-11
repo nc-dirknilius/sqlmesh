@@ -160,8 +160,8 @@ def cli(
         if ctx.invoked_subcommand in SKIP_LOAD_COMMANDS:
             load = False
 
-    # These commands can scope their own load for multi-project contexts.
-    if ctx.invoked_subcommand in ("lint", "render"):
+    # These commands can scope their own load, e.g. to the models of the selected tests.
+    if ctx.invoked_subcommand in ("lint", "render", "test"):
         load = False
 
     # `plan --restate-model` operates entirely against state, so a project with no
@@ -899,8 +899,10 @@ def test(
 
     TESTS are test files, `file.yaml::test_name` selectors, or model files, in which case the
     tests for those models are run. They are unioned, and a test selected more than once still
-    only runs once.
+    only runs once. When only test files are selected, only the models that their tests target
+    or use as inputs, and their upstream models, are loaded.
     """
+    obj.load_for_tests(None if select_model else tests)
     model_names = (
         obj._new_selector().expand_model_selections(select_model) if select_model else None
     )

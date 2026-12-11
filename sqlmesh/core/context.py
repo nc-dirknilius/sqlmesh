@@ -2500,6 +2500,59 @@ class GenericContext(BaseContext, t.Generic[C]):
             if test_adapter:
                 test_adapter.close()
 
+    def load_for_tests(self, tests: t.Optional[t.Collection[str]] = None) -> GenericContext[C]:
+        """Loads the project for running the tests that the given selectors select.
+
+        When every selector is a test file or a `path::test_name`, only the models that the
+        selected tests target or name as inputs are loaded, together with their upstream models,
+        through the project index. An input need not be an upstream model of the tested one; its
+        fixture takes its columns from the model. A load that the index can't serve, such as the
+        first one, reads all model files but still only validates the selected models. Any other
+        selector, or none, loads the whole project.
+
+        Args:
+            tests: Test selectors, as accepted by `test`.
+        """
+        model_fqns = self._model_fqns_of_test_files(tests or [])
+        if model_fqns:
+            return self.load(model_fqns=model_fqns, use_project_index=True)
+        return self.load()
+
+    def _model_fqns_of_test_files(self, tests: t.Collection[str]) -> t.Set[str]:
+        """The models that the tests selected by test file selectors target or name as inputs.
+
+        Returns an empty set if a selector is not a test file or names an unknown test.
+        """
+        model_fqns: t.Set[str] = set()
+        for selector in tests:
+            path, _, test_name = (
+                selector.rpartition("::") if "::" in selector else (selector, "", "")
+            )
+
+            file_tests = None
+            for loader in self._loaders:
+                file_tests = loader.load_model_test_file(Path(path))
+                if file_tests is not None:
+                    break
+            if test_name:
+                file_tests = [test for test in file_tests or [] if test.test_name == test_name]
+            if not file_tests:
+                return set()
+
+            for metadata in file_tests:
+                inputs = metadata.body.get("inputs") or {}
+                if not isinstance(inputs, dict):
+                    return set()
+                model_fqns.update(
+                    normalize_model_name(
+                        name, default_catalog=self.default_catalog, dialect=self.default_dialect
+                    )
+                    for name in (metadata.model_name, *inputs)
+                    if name
+                )
+
+        return model_fqns
+
     @python_api_analytics
     def test(
         self,

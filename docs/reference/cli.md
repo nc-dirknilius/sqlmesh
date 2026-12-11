@@ -631,7 +631,9 @@ Usage: sqlmesh test [OPTIONS] [TESTS]...
 
   TESTS are test files, `file.yaml::test_name` selectors, or model files, in
   which case the tests for those models are run. They are unioned, and a test
-  selected more than once still only runs once.
+  selected more than once still only runs once. When only test files are
+  selected, only the models that their tests target or use as inputs, and their
+  upstream models, are loaded.
 
 Options:
   -k TEXT              Only run tests that match the pattern of substring.
