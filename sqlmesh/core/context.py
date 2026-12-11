@@ -410,6 +410,9 @@ class GenericContext(BaseContext, t.Generic[C]):
         self._model_test_metadata_path_index: t.Dict[Path, t.List[ModelTestMetadata]] = {}
         self._model_test_metadata_fully_qualified_name_index: t.Dict[str, ModelTestMetadata] = {}
         self._models_with_tests: t.Set[str] = set()
+        # Test YAML is parsed on first use rather than on every load, see `_load_model_tests`.
+        self._model_tests_loaded = False
+        self._model_test_files_loaded: t.Set[Path] = set()
 
         self._macros: UniqueKeyDict[str, ExecutableOrMacro] = UniqueKeyDict("macros")
         self._metrics: UniqueKeyDict[str, Metric] = UniqueKeyDict("metrics")
@@ -686,10 +689,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         self._excluded_requirements.clear()
         self._linters.clear()
         self._environment_statements = []
-        self._model_test_metadata.clear()
-        self._model_test_metadata_path_index.clear()
-        self._model_test_metadata_fully_qualified_name_index.clear()
-        self._models_with_tests.clear()
+        self._clear_model_tests()
 
         for loader, project in zip(self._loaders, loaded_projects):
             self._jinja_macros = self._jinja_macros.merge(project.jinja_macros)
@@ -701,16 +701,6 @@ class GenericContext(BaseContext, t.Generic[C]):
             self._requirements.update(project.requirements)
             self._excluded_requirements.update(project.excluded_requirements)
             self._environment_statements.extend(project.environment_statements)
-
-            self._model_test_metadata.extend(project.model_test_metadata)
-            for metadata in project.model_test_metadata:
-                if metadata.path not in self._model_test_metadata_path_index:
-                    self._model_test_metadata_path_index[metadata.path] = []
-                self._model_test_metadata_path_index[metadata.path].append(metadata)
-                self._model_test_metadata_fully_qualified_name_index[
-                    metadata.fully_qualified_test_name
-                ] = metadata
-                self._models_with_tests.add(metadata.model_name)
 
             config = loader.config
             self._linters[config.project] = Linter.from_rules(
@@ -1225,7 +1215,56 @@ class GenericContext(BaseContext, t.Generic[C]):
     @property
     def models_with_tests(self) -> t.Set[str]:
         """Returns all models with tests in this context."""
+        self._load_model_tests()
         return self._models_with_tests
+
+    def _clear_model_tests(self) -> None:
+        self._model_test_metadata.clear()
+        self._model_test_metadata_path_index.clear()
+        self._model_test_metadata_fully_qualified_name_index.clear()
+        self._models_with_tests.clear()
+        self._model_tests_loaded = False
+        self._model_test_files_loaded.clear()
+
+    def _index_model_tests(self, model_test_metadata: t.List[ModelTestMetadata]) -> None:
+        self._model_test_metadata.extend(model_test_metadata)
+        for metadata in model_test_metadata:
+            self._model_test_metadata_path_index.setdefault(metadata.path, []).append(metadata)
+            self._model_test_metadata_fully_qualified_name_index[
+                metadata.fully_qualified_test_name
+            ] = metadata
+            self._models_with_tests.add(metadata.model_name)
+
+    def _load_model_tests(self) -> None:
+        """Parses the test YAML of all projects, unless it has been parsed since the last load.
+
+        Commands that never run a test, such as a plan that skips tests or a run, do not need
+        the tests, so they are parsed on first use rather than on every load.
+        """
+        if self._model_tests_loaded:
+            return
+        # Drop the tests of files parsed one at a time, so that no test is indexed twice.
+        self._clear_model_tests()
+        for loader in self._loaders:
+            self._index_model_tests(loader.load_model_tests())
+        self._model_tests_loaded = True
+
+    def _load_model_test_file(self, path: str) -> bool:
+        """Parses the test YAML of a single test file, unless all tests have been parsed already.
+
+        Returns:
+            Whether the tests of the file are indexed now, False if the path is not a test file.
+        """
+        if self._model_tests_loaded:
+            return True
+        for loader in self._loaders:
+            test_file = loader.find_model_test_file(Path(path))
+            if test_file is not None:
+                if test_file not in self._model_test_files_loaded:
+                    self._model_test_files_loaded.add(test_file)
+                    self._index_model_tests(loader.load_model_test_file(test_file))
+                return True
+        return False
 
     @property
     def snapshots(self) -> t.Dict[str, Snapshot]:
@@ -3827,6 +3866,7 @@ class GenericContext(BaseContext, t.Generic[C]):
 
     def _tests_by_absolute_model_path(self) -> t.Dict[str, t.List[ModelTestMetadata]]:
         """Map each model file to the tests that target the model(s) defined in it."""
+        self._load_model_tests()
         tests_by_model_name: t.Dict[str, t.List[ModelTestMetadata]] = collections.defaultdict(list)
         for metadata in self._model_test_metadata:
             if metadata.model_name:
@@ -3853,7 +3893,12 @@ class GenericContext(BaseContext, t.Generic[C]):
 
         The selector is a test file path or a `path::test_name`. Paths are matched as given
         first, so an unchanged selector never pays for normalization.
+
+        A selector that names a test file parses only that file.
         """
+        if not self._load_model_test_file(selector.rpartition("::")[0] or selector):
+            self._load_model_tests()
+
         if "::" in selector:
             metadata = self._model_test_metadata_fully_qualified_name_index.get(selector)
             if metadata is None:
@@ -3906,6 +3951,9 @@ class GenericContext(BaseContext, t.Generic[C]):
                 nor a known model file. Off by default so that callers which probe arbitrary
                 documents, such as the LSP, keep getting an empty result instead of an error.
         """
+        if not tests:
+            # Test file selectors parse only the files they name.
+            self._load_model_tests()
 
         test_meta = self._model_test_metadata
 

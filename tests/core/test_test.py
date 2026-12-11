@@ -29,6 +29,7 @@ from sqlmesh.core.context import Context, ExecutionContext
 from sqlmesh.core.console import get_console
 from sqlmesh.core.dialect import parse
 from sqlmesh.core.engine_adapter import EngineAdapter
+from sqlmesh.core.loader import SqlMeshLoader
 from sqlmesh.core.macros import MacroEvaluator, macro
 from sqlmesh.core.model import Model, SqlModel, load_sql_based_model, model
 from sqlmesh.core.model.common import ParsableSql
@@ -2899,6 +2900,55 @@ def test_select_model_still_filters_path_selection(tmp_path: Path) -> None:
         context.test(tests=[model_path], model_names=["sqlmesh_example.incremental_model"]).testsRun
         == 0
     )
+
+
+def test_load_does_not_parse_model_tests(tmp_path: Path, mocker: MockerFixture) -> None:
+    """Commands that never run a test don't pay for parsing them, so they're parsed on first use."""
+    init_example_project(tmp_path, engine_type="duckdb")
+    load_test_file = mocker.spy(SqlMeshLoader, "_load_model_test_file")
+
+    context = Context(paths=tmp_path)
+    load_test_file.assert_not_called()
+
+    results = context.test()
+    assert results.testsRun == 1
+    assert results.wasSuccessful()
+    assert load_test_file.call_count == 1
+
+    # The parsed tests are kept until the next load.
+    assert context.models_with_tests == {"sqlmesh_example.full_model"}
+    assert load_test_file.call_count == 1
+
+    context.load()
+    assert load_test_file.call_count == 1
+    assert [test.test_name for test in context.select_tests()] == ["test_example_full_model"]
+    assert load_test_file.call_count == 2
+
+
+def test_test_file_selector_parses_only_that_file(tmp_path: Path, mocker: MockerFixture) -> None:
+    """Running the tests of one file doesn't parse every other test file."""
+    init_example_project(tmp_path, engine_type="duckdb")
+    test_path = tmp_path / "tests" / "test_full_model.yaml"
+    other_test_path = tmp_path / "tests" / "test_full_model_other.yaml"
+    other_test_path.write_text(
+        test_path.read_text().replace("test_example_full_model", "test_other_full_model")
+    )
+
+    context = Context(paths=tmp_path)
+    load_test_file = mocker.spy(SqlMeshLoader, "_load_model_test_file")
+
+    assert context.test(tests=[str(test_path)]).testsRun == 1
+    assert context.test(tests=[f"{test_path}::test_example_full_model"]).testsRun == 1
+    assert [call.args[1] for call in load_test_file.call_args_list] == [test_path]
+
+    # Selecting all tests parses every file, and the file parsed before is not indexed twice.
+    assert sorted(test.test_name for test in context.select_tests()) == [
+        "test_example_full_model",
+        "test_other_full_model",
+    ]
+    assert load_test_file.call_count == 3
+    assert context.test(tests=[str(test_path)]).testsRun == 1
+    assert load_test_file.call_count == 3
 
 
 def test_freeze_time_concurrent(tmp_path: Path) -> None:

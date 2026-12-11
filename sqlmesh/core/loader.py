@@ -67,7 +67,6 @@ class LoadedProject:
     excluded_requirements: t.Set[str]
     environment_statements: t.List[EnvironmentStatements]
     user_rules: RuleSet
-    model_test_metadata: t.List[ModelTestMetadata]
     indexed_model_fqns: t.Optional[t.Set[str]] = None
 
 
@@ -263,8 +262,6 @@ class Loader(abc.ABC):
 
             user_rules = self._load_linting_rules()
 
-            model_test_metadata = self.load_model_tests()
-
             project = LoadedProject(
                 macros=macros,
                 jinja_macros=jinja_macros,
@@ -276,7 +273,6 @@ class Loader(abc.ABC):
                 excluded_requirements=excluded_requirements,
                 environment_statements=environment_statements,
                 user_rules=user_rules,
-                model_test_metadata=model_test_metadata,
                 indexed_model_fqns=indexed_model_fqns,
             )
             return project
@@ -452,6 +448,29 @@ class Loader(abc.ABC):
 
     def load_model_tests(self) -> t.List[ModelTestMetadata]:
         """Loads YAML-based model tests"""
+        return []
+
+    def find_model_test_file(self, path: Path) -> t.Optional[Path]:
+        """Finds the YAML-based model test file a path points to.
+
+        Args:
+            path: A path, absolute or relative to the working directory.
+
+        Returns:
+            The path of the test file as `load_model_tests` names it, or None if the path is not a
+            test file of this project.
+        """
+        return None
+
+    def load_model_test_file(self, path: Path) -> t.List[ModelTestMetadata]:
+        """Loads the YAML-based model tests of a single test file.
+
+        Args:
+            path: The path of a test file, as returned by `find_model_test_file`.
+
+        Returns:
+            The tests defined in the file.
+        """
         return []
 
     def _glob_paths(
@@ -1072,6 +1091,11 @@ class SqlMeshLoader(Loader):
 
         return model_test_metadata
 
+    def _is_ignored_test_file(self, path: Path) -> bool:
+        return any(
+            path.match(ignore_pattern) for ignore_pattern in self.config.ignore_patterns or []
+        )
+
     def load_model_tests(self) -> t.List[ModelTestMetadata]:
         """Loads YAML-based model tests"""
         test_meta_list: t.List[ModelTestMetadata] = []
@@ -1082,15 +1106,32 @@ class SqlMeshLoader(Loader):
             search_path.glob("**/test*.yaml"),
             search_path.glob("**/test*.yml"),
         ):
-            if any(
-                yaml_file.match(ignore_pattern)
-                for ignore_pattern in self.config.ignore_patterns or []
-            ):
+            if self._is_ignored_test_file(yaml_file):
                 continue
 
             test_meta_list.extend(self._load_model_test_file(yaml_file).values())
 
         return test_meta_list
+
+    def find_model_test_file(self, path: Path) -> t.Optional[Path]:
+        search_path = Path(self.config_path) / c.TESTS
+        try:
+            relative_path = Path(os.path.abspath(path)).relative_to(os.path.abspath(search_path))
+        except ValueError:
+            return None
+
+        test_file = search_path / relative_path
+        if (
+            not (test_file.match("test*.yaml") or test_file.match("test*.yml"))
+            or not test_file.is_file()
+            or self._is_ignored_test_file(test_file)
+        ):
+            return None
+
+        return test_file
+
+    def load_model_test_file(self, path: Path) -> t.List[ModelTestMetadata]:
+        return list(self._load_model_test_file(path).values())
 
     class _Cache(CacheBase):
         def __init__(self, loader: SqlMeshLoader, config_path: Path):

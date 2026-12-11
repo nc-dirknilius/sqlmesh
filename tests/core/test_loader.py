@@ -201,3 +201,30 @@ def my_model(context, **kwargs):
     assert model.description == "model_payload_a"
     path_b.write_text(model_payload_b)
     context.load()  # raise no error to duplicate key if the functions are identical (by registry class_method)
+
+
+def test_find_model_test_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    init_example_project(tmp_path, engine_type="duckdb")
+    with open(tmp_path / "config.yaml", "a", encoding="utf-8") as config_file:
+        config_file.write("\nignore_patterns:\n  - tests/test_ignored.yaml\n")
+    tests_path = tmp_path / "tests"
+    test_path = tests_path / "test_full_model.yaml"
+    (tests_path / "test_ignored.yaml").write_text(test_path.read_text())
+    (tests_path / "fixture.yaml").write_text(test_path.read_text())
+
+    loader = Context(paths=tmp_path)._loaders[0]
+
+    assert loader.find_model_test_file(test_path) == test_path
+    assert [test.test_name for test in loader.load_model_test_file(test_path)] == [
+        "test_example_full_model"
+    ]
+
+    # A relative path finds the test file under the same path that loading all tests uses.
+    monkeypatch.chdir(tmp_path)
+    assert loader.find_model_test_file(Path("tests/test_full_model.yaml")) == test_path
+    assert [test.path for test in loader.load_model_tests()] == [test_path]
+
+    assert loader.find_model_test_file(tests_path / "test_ignored.yaml") is None
+    assert loader.find_model_test_file(tests_path / "fixture.yaml") is None
+    assert loader.find_model_test_file(tests_path / "test_missing.yaml") is None
+    assert loader.find_model_test_file(tmp_path / "models" / "full_model.sql") is None
