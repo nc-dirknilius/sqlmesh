@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import datetime
+import gc
+import os
 import re
 import typing as t
 import io
@@ -37,6 +39,7 @@ from sqlmesh.core.test.result import ModelTextTestResult
 from sqlmesh.core.test.context import TestExecutionContext
 from sqlmesh.utils import Verbosity
 from sqlmesh.utils.errors import ConfigError, SQLMeshError, TestError
+from sqlmesh.utils.windows import IS_WINDOWS
 from sqlmesh.utils.yaml import dump as dump_yaml
 from sqlmesh.utils.yaml import load as load_yaml
 
@@ -3809,3 +3812,164 @@ def test_filter_tests_by_model_names():
         dialect="duckdb",
     )
     assert [t.test_name for t in filtered_short] == ["t1"]
+
+
+@pytest.mark.isolated
+@pytest.mark.skipif(IS_WINDOWS, reason="Tests only run in forked processes on POSIX systems")
+@use_terminal_console
+def test_processes_report_the_same_results_as_one_process(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    (models_dir / "foo.sql").write_text(
+        """
+        MODEL (name test.foo, kind FULL);
+
+        WITH model_cte AS (SELECT 1 AS id) SELECT id FROM model_cte
+        """
+    )
+    (models_dir / "bar.sql").write_text(
+        """
+        MODEL (name test.bar, kind FULL);
+
+        SELECT id FROM test.foo
+        """
+    )
+
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_foo.yaml").write_text(
+        """
+test_foo_passes:
+  model: test.foo
+  outputs:
+    query:
+      - id: 1
+
+test_foo_fails_cte_and_query:
+  description: Both the CTE and the query fail
+  model: test.foo
+  outputs:
+    ctes:
+      model_cte:
+        - id: 2
+    query:
+      - id: 2
+"""
+    )
+    (tests_dir / "test_bar.yaml").write_text(
+        """
+test_bar_passes:
+  model: test.bar
+  inputs:
+    test.foo:
+      - id: 5
+  outputs:
+    query:
+      - id: 5
+
+test_bar_errors:
+  model: test.bar
+  schema: fixed_test_schema
+  inputs:
+    test.foo:
+      query: SELECT id FROM missing_table
+  outputs:
+    query:
+      - id: 1
+
+test_bar_fails:
+  model: test.bar
+  inputs:
+    test.foo:
+      - id: 5
+  outputs:
+    query:
+      - id: 6
+"""
+    )
+
+    config = Config(
+        default_connection=DuckDBConnectionConfig(),
+        model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+    )
+    context = Context(paths=tmp_path, config=config)
+
+    def run_tests(processes: int) -> t.Tuple[ModelTextTestResult, str]:
+        with capture_output() as captured_output:
+            result = context.test(processes=processes)
+        # The progress characters of the worker processes are not captured, so compare the
+        # output from the failure details on, and ignore the duration.
+        output = captured_output.stdout
+        details = output[output.index(unittest.TextTestResult.separator1) :]
+        return result, re.sub(r"in [\d.]+ seconds", "in N seconds", details)
+
+    in_process_result, in_process_output = run_tests(processes=1)
+    with patch.object(get_console(), "log_status_update") as log_status_update:
+        result, output = run_tests(processes=2)
+
+    log_status_update.assert_called_once_with("created: 2/2 workers [5 tests]")
+    assert output == in_process_output
+
+    assert result.testsRun == in_process_result.testsRun == 5
+    assert not result.wasSuccessful()
+    assert [str(test) for test in result.successes] == [
+        str(test) for test in in_process_result.successes
+    ]
+    for attribute in ("failures", "errors", "skipped"):
+        assert [str(test) for test, _ in getattr(result, attribute)] == [
+            str(test) for test, _ in getattr(in_process_result, attribute)
+        ]
+    assert [len(tables) for tables in result.failure_tables] == [1, 1, 1]
+    assert [f"{test.path}::{test.test_name}" for test in result.get_fail_and_error_tests()] == [
+        f"{test.path}::{test.test_name}" for test in in_process_result.get_fail_and_error_tests()
+    ]
+
+    for output_text in (
+        'Data mismatch (CTE "model_cte")',
+        "Both the CTE and the query fail",
+        "ERROR: test_bar_errors",
+        "Ran 5 tests against duckdb in N seconds.",
+        "Failed tests (3):",
+    ):
+        assert output_text in output
+
+
+@pytest.mark.isolated
+@pytest.mark.skipif(IS_WINDOWS, reason="Tests only run in forked processes on POSIX systems")
+def test_processes_do_not_collect_inherited_objects(tmp_path: Path, mocker: MockerFixture) -> None:
+    """A DuckDB database that a worker destroys waits forever for threads of the parent process."""
+    from sqlmesh.core.test import runner
+
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "foo.sql").write_text("MODEL (name test.foo, kind FULL); SELECT 1 AS id")
+    (tmp_path / "tests").mkdir()
+    for name in ("test_foo_1", "test_foo_2"):
+        (tmp_path / "tests" / f"{name}.yaml").write_text(
+            f"{name}:\n  model: test.foo\n  outputs:\n    query:\n      - id: 1\n"
+        )
+    context = Context(
+        paths=tmp_path,
+        config=Config(
+            default_connection=DuckDBConnectionConfig(),
+            model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+        ),
+    )
+
+    freeze_counts_dir = tmp_path / "freeze_counts"
+    freeze_counts_dir.mkdir()
+    init_test_worker = runner._init_test_worker
+
+    def record_freeze_count(args: t.Any) -> None:
+        init_test_worker(args)
+        (freeze_counts_dir / str(os.getpid())).write_text(str(gc.get_freeze_count()))
+
+    mocker.patch.object(runner, "_init_test_worker", record_freeze_count)
+
+    assert context.test(processes=2).wasSuccessful()
+
+    # The workers inherit the objects of this process frozen, so their garbage collection
+    # never destroys them, and this process unfreezes them afterwards.
+    freeze_counts = [int(path.read_text()) for path in freeze_counts_dir.iterdir()]
+    assert len(freeze_counts) == 2
+    assert all(freeze_counts)
+    assert gc.get_freeze_count() == 0

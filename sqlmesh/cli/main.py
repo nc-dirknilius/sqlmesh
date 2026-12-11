@@ -830,6 +830,27 @@ def create_test(
     )
 
 
+def _parse_numprocesses(_ctx: click.Context, _param: click.Parameter, value: str) -> int:
+    """Resolves the value of `sqlmesh test -n` like pytest-xdist: a number, 'auto' or 'logical'."""
+    if value in ("auto", "logical"):
+        count = None
+        try:
+            import psutil
+
+            count = psutil.cpu_count(logical=value == "logical")
+        except ImportError:
+            pass
+        # Without psutil, use the CPUs this process may use (Python 3.13+) or all of them.
+        return count or getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    try:
+        processes = int(value)
+    except ValueError:
+        processes = -1
+    if processes < 0:
+        raise click.BadParameter(f"expected a number, 'auto' or 'logical', got {value!r}.")
+    return processes
+
+
 @cli.command("test")
 @opt.match_pattern
 @opt.verbose
@@ -851,6 +872,16 @@ def create_test(
     expose_value=False,
     help="Run tests using only locally loaded project files without loading state. Tests whose model is not loaded are skipped with a warning rather than failing.",
 )
+@click.option(
+    "-n",
+    "--numprocesses",
+    "processes",
+    metavar="NUM|auto|logical",
+    default="1",
+    show_default=True,
+    callback=_parse_numprocesses,
+    help="Run the tests in this many forked processes: a number, 'auto' (physical CPUs) or 'logical' (logical CPUs). The project is loaded once and each process runs a share of the tests. 0 and 1 run them in this process.",
+)
 @click.argument("tests", nargs=-1)
 @click.pass_obj
 @error_handler
@@ -861,6 +892,7 @@ def test(
     verbose: int,
     preserve_fixtures: bool,
     select_model: t.List[str],
+    processes: int,
     tests: t.List[str],
 ) -> None:
     """Run model unit tests.
@@ -879,6 +911,7 @@ def test(
         preserve_fixtures=preserve_fixtures,
         model_names=model_names,
         raise_on_unknown_paths=True,
+        processes=processes,
     )
     if not result.wasSuccessful():
         exit(1)

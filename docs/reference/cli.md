@@ -643,6 +643,12 @@ Options:
   --local              Run tests using only locally loaded project files
                        without loading state. Tests whose model is not loaded
                        are skipped with a warning rather than failing.
+  -n, --numprocesses NUM|auto|logical
+                       Run the tests in this many forked processes: a number,
+                       'auto' (physical CPUs) or 'logical' (logical CPUs). The
+                       project is loaded once and each process runs a share of
+                       the tests. 0 and 1 run them in this process.  [default:
+                       1]
   --help               Show this message and exit.
 ```
 

@@ -2510,8 +2510,22 @@ class GenericContext(BaseContext, t.Generic[C]):
         stream: t.Optional[t.TextIO] = None,
         model_names: t.Optional[t.Collection[str]] = None,
         raise_on_unknown_paths: bool = False,
+        processes: int = 1,
     ) -> ModelTextTestResult:
-        """Discover and run model tests"""
+        """Discover and run model tests
+
+        Args:
+            match_patterns: Patterns matched against fully qualified test names.
+            tests: Test selectors, see `select_tests`.
+            verbosity: The verbosity level.
+            preserve_fixtures: Preserve the fixture tables in the testing database.
+            stream: The stream to write the unittest output to.
+            model_names: If given, only the tests of these models are run.
+            raise_on_unknown_paths: Whether to raise when a selector matches nothing.
+            processes: The number of forked worker processes to run the tests in. The project
+                is not reloaded: the workers inherit it. With 0 or 1, and on Windows, the tests
+                run in this process.
+        """
         if verbosity >= Verbosity.VERBOSE:
             import pandas as pd
 
@@ -2546,6 +2560,7 @@ class GenericContext(BaseContext, t.Generic[C]):
             stream=stream,
             default_catalog=self.default_catalog,
             default_catalog_dialect=self.config.dialect or "",
+            processes=processes,
         )
         result.tests_skipped = tests_skipped
 

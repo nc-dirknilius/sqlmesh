@@ -2,7 +2,9 @@ import json
 import os
 import pytest
 import string
+import sys
 import time_machine
+import typing as t
 from os import getcwd, path, remove
 from pathlib import Path
 from shutil import rmtree
@@ -20,6 +22,7 @@ from sqlmesh.core.state_sync.base import SCHEMA_VERSION
 from sqlmesh.integrations.dlt import generate_dlt_models
 from sqlmesh.utils import major_minor
 from sqlmesh.utils.date import now_ds, time_like_to_str, timedelta, to_datetime, yesterday_ds
+from sqlmesh.utils.windows import IS_WINDOWS
 from sqlmesh.core.config.connection import DIALECT_TO_TYPE
 
 FREEZE_TIME = "2023-01-01 00:00:00 UTC"
@@ -3076,6 +3079,111 @@ def test_test_unknown_path_fails(runner: CliRunner, tmp_path: Path) -> None:
     )
     assert result.exit_code != 0
     assert "is not a known model or test file" in result.output
+
+
+@pytest.mark.parametrize(
+    "args, expected",
+    [
+        ([], 1),
+        (["-n", "2"], 2),
+        (["--numprocesses", "2"], 2),
+        (["--numprocesses=3"], 3),
+        (["-n", "0"], 0),
+    ],
+)
+def test_test_numprocesses(
+    runner: CliRunner, tmp_path: Path, mocker, args: t.List[str], expected: int
+) -> None:
+    create_example_project(tmp_path)
+    test = mocker.patch.object(Context, "test")
+
+    result = runner.invoke(cli, ["--paths", str(tmp_path), "test", *args])
+
+    assert result.exit_code == 0, f"Test failed: {result.output}\nException: {result.exception}"
+    assert test.call_args.kwargs["processes"] == expected
+
+
+@pytest.mark.parametrize("value, logical", [("auto", False), ("logical", True)])
+def test_test_numprocesses_counts_cpus(
+    runner: CliRunner, tmp_path: Path, mocker, value: str, logical: bool
+) -> None:
+    psutil = pytest.importorskip("psutil")
+    create_example_project(tmp_path)
+    cpu_count = mocker.patch.object(psutil, "cpu_count", return_value=6)
+    test = mocker.patch.object(Context, "test")
+
+    result = runner.invoke(cli, ["--paths", str(tmp_path), "test", "-n", value])
+
+    assert result.exit_code == 0, f"Test failed: {result.output}\nException: {result.exception}"
+    cpu_count.assert_called_once_with(logical=logical)
+    assert test.call_args.kwargs["processes"] == 6
+
+
+def test_test_numprocesses_counts_cpus_without_psutil(
+    runner: CliRunner, tmp_path: Path, mocker, monkeypatch
+) -> None:
+    create_example_project(tmp_path)
+    test = mocker.patch.object(Context, "test")
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    monkeypatch.setattr(os, "process_cpu_count", lambda: 3, raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 3)
+
+    result = runner.invoke(cli, ["--paths", str(tmp_path), "test", "-n", "auto"])
+
+    assert result.exit_code == 0, f"Test failed: {result.output}\nException: {result.exception}"
+    assert test.call_args.kwargs["processes"] == 3
+
+
+@pytest.mark.parametrize("value", ["x", "-1", "1.5"])
+def test_test_numprocesses_rejects_invalid_values(
+    runner: CliRunner, tmp_path: Path, mocker, value: str
+) -> None:
+    create_example_project(tmp_path)
+    test = mocker.patch.object(Context, "test")
+
+    result = runner.invoke(cli, ["--paths", str(tmp_path), "test", f"--numprocesses={value}"])
+
+    assert result.exit_code == 2
+    assert f"expected a number, 'auto' or 'logical', got '{value}'." in result.output
+    test.assert_not_called()
+
+
+@pytest.mark.isolated
+@pytest.mark.skipif(IS_WINDOWS, reason="Tests only run in forked processes on POSIX systems")
+def test_test_numprocesses_runs_tests_in_processes(runner: CliRunner, tmp_path: Path) -> None:
+    create_example_project(tmp_path)
+    add_incremental_model_test(tmp_path)
+
+    result = runner.invoke(cli, ["--paths", str(tmp_path), "test", "-n", "2"])
+
+    assert result.exit_code == 0, f"Test failed: {result.output}\nException: {result.exception}"
+    assert "created: 2/2 workers [2 tests]" in result.output
+    assert "Successfully Ran 2 tests" in " ".join(result.output.split())
+
+    (tmp_path / "tests" / "test_failing_full_model.yaml").write_text(
+        """
+test_failing_full_model:
+  model: sqlmesh_example.full_model
+  inputs:
+    sqlmesh_example.incremental_model:
+      rows:
+      - id: 1
+        item_id: 1
+  outputs:
+    query:
+      rows:
+      - item_id: 1
+        num_orders: 2
+"""
+    )
+
+    result = runner.invoke(cli, ["--paths", str(tmp_path), "test", "-n", "2"])
+
+    assert result.exit_code == 1
+    assert "created: 2/2 workers [3 tests]" in result.output
+    assert "Data mismatch" in result.output
+    assert "test_failing_full_model.yaml::test_failing_full_model" in "".join(result.output.split())
+    assert "Failed tests (1):" in result.output
 
 
 def test_test_local_runs_project_unit_tests(runner: CliRunner, tmp_path: Path, mocker) -> None:

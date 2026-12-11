@@ -494,6 +494,15 @@ In multi-repository setups, or when running tests for only a subset of projects,
 
 So a passing exit code alone does not mean every test you expected actually ran. Watch the output for these warnings, and keep in mind that a hook using `--local` will not fail on them.
 
+Most of the time of a unit test is spent in Python, rendering the model's query and generating its SQL, so a large test suite runs faster in several processes. Pass `-n` (`--numprocesses`) to run the tests in that many processes:
+
+```bash
+$ sqlmesh test -n 4
+created: 4/4 workers [120 tests]
+```
+
+The project is loaded once, and the processes are forked from the `sqlmesh test` process, so they don't load it again. Each process runs a share of the tests, each test on its own connection of the test engine, and the results are reported as if the tests had run in a single process. Besides a number, `-n` accepts `auto`, the number of physical CPUs, and `logical`, the number of logical CPUs. Without the `psutil` package installed, both are the number of CPUs that the process may use. With the default of `1` or with `0`, and on Windows, the tests run in the `sqlmesh test` process.
+
 ### Testing using notebooks
 
 You can execute tests on demand using the `%run_test` notebook magic as follows:

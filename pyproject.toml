@@ -233,6 +233,7 @@ module = [
     "pyodbc.*",
     "mssql_python.*",
     "psycopg2.*",
+    "psutil.*",
     "pytest_lazyfixture.*",
     "dbt.adapters.*",
     "slack_sdk.*",
