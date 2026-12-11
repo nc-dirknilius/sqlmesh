@@ -20,7 +20,6 @@ from dataclasses import dataclass
 logger = logging.getLogger(__name__)
 
 if t.TYPE_CHECKING:
-    from sqlmesh.core.snapshot import SnapshotId
     from sqlmesh.core.linter.rule import Rule
 
     T = t.TypeVar("T")
@@ -200,26 +199,6 @@ _optimized_query_cache: t.Optional[OptimizedQueryCache] = None
 def _init_optimized_query_cache(optimized_query_cache: OptimizedQueryCache) -> None:
     global _optimized_query_cache
     _optimized_query_cache = optimized_query_cache
-
-
-def load_optimized_query(
-    model_snapshot_id: t.Tuple[Model, SnapshotId],
-) -> t.Tuple[SnapshotId, t.Optional[str]]:
-    assert _optimized_query_cache
-    model, snapshot_id = model_snapshot_id
-
-    entry_name = None
-
-    if isinstance(model, SqlModel):
-        try:
-            entry_name = _optimized_query_cache.put(model)
-        except:
-            # this can happen if there is a query rendering error.
-            # for example, the model query references some python library or function that was available
-            # at the time the model was created but has since been removed locally
-            logger.exception(f"Failed to cache optimized query for model '{model.name}'")
-
-    return snapshot_id, entry_name
 
 
 def load_optimized_query_and_mapping(

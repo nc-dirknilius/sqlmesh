@@ -1433,7 +1433,10 @@ def test_get_expired_snapshots_does_not_optimize_queries(
         )
         assert qualify.call_count == 0
 
-        state_sync.get_snapshots([snapshot.snapshot_id])
+        # Other reads prepare the optimized query, which is loaded on the first render.
+        snapshots = state_sync.get_snapshots([snapshot.snapshot_id])
+        assert qualify.call_count == 0
+        snapshots[snapshot.snapshot_id].model.render_query()
         assert qualify.call_count > 0
 
 

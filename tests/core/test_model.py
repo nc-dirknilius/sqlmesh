@@ -1,5 +1,6 @@
 # ruff: noqa: F811
 import json
+import pickle
 import typing as t
 import re
 from datetime import date, datetime
@@ -3787,6 +3788,37 @@ def test_batch_size_validation():
 
     with pytest.raises(ConfigError):
         load_sql_based_model(expressions, path=Path("./examples/sushi/models/test_model.sql"))
+
+
+def test_defer_optimized_query(mocker: MockerFixture) -> None:
+    model = SqlModel(name="db.model", query=parse_one("SELECT 1 AS id"))
+    load = mocker.Mock()
+
+    # The deferred load is not pickled, e.g. into the snapshot cache.
+    model.defer_optimized_query(load)
+    assert "_deferred_optimized_query" not in pickle.loads(pickle.dumps(model)).__dict__
+
+    # Renders that cannot use the cache don't run the load; the first one that can runs it once.
+    model.render_query(start="2024-01-01", end="2024-01-02")
+    load.assert_not_called()
+    model.render_query()
+    model.render_query()
+    load.assert_called_once_with(model)
+
+    # A load deferred after the first render runs on the next cacheable render.
+    later_load = mocker.Mock()
+    model.defer_optimized_query(later_load)
+    model.render_query()
+    later_load.assert_called_once_with(model)
+
+    # Updating the cache supersedes a deferred load.
+    superseded_load = mocker.Mock()
+    model.defer_optimized_query(superseded_load)
+    model._query_renderer.update_cache(parse_one("SELECT 2 AS id"), optimized=True)
+    rendered_query = model.render_query()
+    assert rendered_query is not None
+    assert rendered_query.sql() == "SELECT 2 AS id"
+    superseded_load.assert_not_called()
 
 
 def test_model_cache(tmp_path: Path, mocker: MockerFixture):

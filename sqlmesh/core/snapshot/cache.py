@@ -4,12 +4,8 @@ import logging
 import typing as t
 
 from pathlib import Path
-from sqlmesh.core.model.cache import (
-    OptimizedQueryCache,
-    optimized_query_cache_pool,
-    load_optimized_query,
-)
-from sqlmesh.core import constants as c
+from sqlmesh.core.model import SqlModel
+from sqlmesh.core.model.cache import OptimizedQueryCache
 from sqlmesh.core.snapshot.definition import Snapshot, SnapshotId
 from sqlmesh.utils.cache import FileCache
 
@@ -34,7 +30,8 @@ class SnapshotCache:
         Args:
             snapshot_ids: Target snapshot IDs to fetch.
             loader: The loader to load snapshot records that are missing in the cache.
-            load_optimized_queries: Whether to prepare optimized queries for model snapshots.
+            load_optimized_queries: Whether to prepare optimized queries for model snapshots. A
+                model loads its optimized query on its first render rather than here.
 
         Returns:
             A tuple where the first value represents the fetched snapshots, and the second value is a set of
@@ -58,31 +55,13 @@ class SnapshotCache:
             for snapshot in loaded_snapshots:
                 snapshots[snapshot.snapshot_id] = snapshot
 
-        if load_optimized_queries:
-            with optimized_query_cache_pool(self._optimized_query_cache) as executor:
-                for key, entry_name in executor.map(
-                    load_optimized_query,
-                    (
-                        (snapshot.model, s_id)
-                        for s_id, snapshot in snapshots.items()
-                        if snapshot.is_model
-                    ),
-                ):
-                    if entry_name:
-                        self._optimized_query_cache.with_optimized_query(
-                            snapshots[key].model, entry_name
-                        )
-
         for snapshot in snapshots.values():
             self._update_node_hash_cache(snapshot)
 
-            if load_optimized_queries and snapshot.is_model and c.MAX_FORK_WORKERS == 1:
-                try:
-                    self._optimized_query_cache.with_optimized_query(snapshot.model)
-                except Exception:
-                    logger.exception(
-                        "Failed to cache optimized query for snapshot %s", snapshot.snapshot_id
-                    )
+            # Callers such as Context._snapshots replace most of these models with local ones
+            # that already carry their optimized query, so it is only loaded when rendered.
+            if load_optimized_queries and isinstance(snapshot.node, SqlModel):
+                snapshot.node.defer_optimized_query(self._load_optimized_query)
 
             self.put(snapshot)
 
@@ -95,15 +74,22 @@ class SnapshotCache:
             return
 
         try:
-            if snapshot.is_model:
-                # make sure we preload full_depends_on
-                snapshot.model.full_depends_on
+            # full_depends_on is not preloaded: it would render the model, and so load its
+            # optimized query. Models compute it on first use.
             self._snapshot_cache.put(entry_name, value=snapshot)
         except Exception:
             logger.exception("Failed to cache snapshot %s", snapshot.snapshot_id)
 
     def clear(self) -> None:
         self._snapshot_cache.clear()
+
+    def _load_optimized_query(self, model: SqlModel) -> None:
+        try:
+            self._optimized_query_cache.with_optimized_query(model)
+        except Exception:
+            # The query may no longer render, e.g. when a Python function it uses was removed
+            # locally; the render that triggered this load then reports the error itself.
+            logger.exception("Failed to cache optimized query for model %s", model.name)
 
     @staticmethod
     def _entry_name(snapshot_id: SnapshotId) -> str:

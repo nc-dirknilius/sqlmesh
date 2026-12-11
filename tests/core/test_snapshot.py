@@ -36,8 +36,10 @@ from sqlmesh.core.model import (
     load_sql_based_model,
     CustomKind,
 )
+from sqlmesh.core.model.cache import OptimizedQueryCache
 from sqlmesh.core.model.kind import TimeColumn, ModelKindName
 from sqlmesh.core.node import IntervalUnit
+from sqlmesh.core.renderer import QueryRenderer
 from sqlmesh.core.signal import signal
 from sqlmesh.core.snapshot import (
     DeployabilityIndex,
@@ -3066,6 +3068,9 @@ def test_snapshot_cache(make_snapshot, tmp_path):
     assert loader_called_times == 1
 
     cached_snapshot = cache.get_or_load([snapshot.snapshot_id], _loader)[0][snapshot.snapshot_id]
+    # The optimized query is loaded on the first render.
+    assert cached_snapshot.model._query_renderer._optimized_cache is None
+    cached_snapshot.model.render_query()
     assert cached_snapshot.model._query_renderer._optimized_cache is not None
     assert cached_snapshot.model._data_hash is not None
     assert cached_snapshot.model._metadata_hash is not None
@@ -3078,6 +3083,62 @@ def test_snapshot_cache(make_snapshot, tmp_path):
         set(),
     )
     assert loader_called_times == 2
+
+
+def test_snapshot_cache_loads_optimized_query_on_first_render(
+    make_snapshot: t.Callable, tmp_path: Path, mocker: MockerFixture
+) -> None:
+    model = SqlModel(
+        name="db.model",
+        query=parse_one("SELECT x.id, x.name FROM (SELECT 1 AS id, 'a' AS name) AS x"),
+    )
+    snapshot = make_snapshot(model)
+    cache = SnapshotCache(tmp_path / "cache")
+
+    def read_from_state(snapshot_ids: t.Set[SnapshotId]) -> t.Collection[Snapshot]:
+        return [pickle.loads(pickle.dumps(snapshot))]
+
+    with_optimized_query = mocker.spy(OptimizedQueryCache, "with_optimized_query")
+    optimize_query = mocker.spy(QueryRenderer, "_optimize_query")
+
+    state_model = cache.get_or_load({snapshot.snapshot_id}, read_from_state)[0][
+        snapshot.snapshot_id
+    ].model
+    with_optimized_query.assert_not_called()
+    optimize_query.assert_not_called()
+
+    # The first render loads the optimized query and matches an eagerly rendered model.
+    assert state_model.render_query() == model.render_query()
+    with_optimized_query.assert_called_once()
+    assert state_model.columns_to_types == model.columns_to_types
+    assert state_model.full_depends_on == model.full_depends_on
+    assert state_model.violated_rules_for_query == model.violated_rules_for_query
+    with_optimized_query.assert_called_once()
+
+    # A snapshot read from the cache later finds the optimized query in the cache.
+    optimize_query.reset_mock()
+    cached_model = cache.get_or_load({snapshot.snapshot_id}, read_from_state)[0][
+        snapshot.snapshot_id
+    ].model
+    assert cached_model.render_query() == model.render_query()
+    optimize_query.assert_not_called()
+
+
+def test_snapshot_cache_skips_optimized_query_when_not_requested(
+    make_snapshot: t.Callable, tmp_path: Path, mocker: MockerFixture
+) -> None:
+    snapshot = make_snapshot(SqlModel(name="db.model", query=parse_one("SELECT 1 AS id")))
+    cache = SnapshotCache(tmp_path / "cache")
+    with_optimized_query = mocker.spy(OptimizedQueryCache, "with_optimized_query")
+
+    state_model = cache.get_or_load(
+        {snapshot.snapshot_id},
+        lambda _: [pickle.loads(pickle.dumps(snapshot))],
+        load_optimized_queries=False,
+    )[0][snapshot.snapshot_id].model
+
+    assert state_model.render_query() is not None
+    with_optimized_query.assert_not_called()
 
 
 def test_snapshot_pickle_intervals(make_snapshot):

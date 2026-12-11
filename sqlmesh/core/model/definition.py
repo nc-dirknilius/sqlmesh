@@ -1398,6 +1398,7 @@ class SqlModel(_Model):
         state["__dict__"] = state["__dict__"].copy()
         # query renderer is very expensive to serialize
         state["__dict__"].pop("_query_renderer", None)
+        state["__dict__"].pop("_deferred_optimized_query", None)
         state["__dict__"].pop("column_descriptions", None)
         private = state[PRIVATE_FIELDS]
         private["_columns_to_types"] = None
@@ -1604,10 +1605,22 @@ class SqlModel(_Model):
         self._is_metadata_only_change_cache[id(previous)] = is_metadata_change
         return is_metadata_change
 
+    def defer_optimized_query(self, load: t.Callable[[SqlModel], None]) -> None:
+        """Fills the query cache with `load(self)` on the first cacheable render, not now.
+
+        Snapshots read from state are often never rendered, e.g. when the context swaps in
+        its local model, so loading their optimized query eagerly is wasted work.
+        """
+        renderer = self.__dict__.get("_query_renderer")
+        if renderer is None:
+            self.__dict__["_deferred_optimized_query"] = load
+        else:
+            renderer.defer_cache(partial(load, self))
+
     @cached_property
     def _query_renderer(self) -> QueryRenderer:
         no_quote_identifiers = self.kind.is_view and self.dialect in ("trino", "spark")
-        return QueryRenderer(
+        renderer = QueryRenderer(
             self.query,
             self.dialect,
             self.macro_definitions,
@@ -1621,6 +1634,10 @@ class SqlModel(_Model):
             optimize_query=self.optimize_query,
             model=self,
         )
+        load = self.__dict__.pop("_deferred_optimized_query", None)
+        if load is not None:
+            renderer.defer_cache(partial(load, self))
+        return renderer
 
     @property
     def _data_hash_values_no_sql(self) -> t.List[str]:

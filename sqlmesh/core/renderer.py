@@ -598,6 +598,11 @@ class QueryRenderer(BaseExpressionRenderer):
         super().__init__(*args, **kwargs)
         self._optimized_cache: t.Optional[exp.Query] = None
         self._violated_rules: t.Dict[type[Rule], t.Any] = {}
+        self._deferred_cache: t.Optional[t.Callable[[], None]] = None
+
+    def defer_cache(self, load: t.Callable[[], None]) -> None:
+        """Defers filling the cache to `load`, which runs before the first cacheable render."""
+        self._deferred_cache = load
 
     def update_schema(self, schema: t.Dict[str, t.Any]) -> None:
         super().update_schema(schema)
@@ -641,6 +646,10 @@ class QueryRenderer(BaseExpressionRenderer):
         should_cache = self._should_cache(
             runtime_stage, start, end, execution_time, *kwargs.values()
         )
+
+        if should_cache and self._deferred_cache is not None:
+            load, self._deferred_cache = self._deferred_cache, None
+            load()
 
         if should_cache and self._optimized_cache:
             query = self._optimized_cache
@@ -714,6 +723,7 @@ class QueryRenderer(BaseExpressionRenderer):
         violated_rules: t.Optional[t.Dict[type[Rule], t.Any]] = None,
         optimized: bool = False,
     ) -> None:
+        self._deferred_cache = None
         if optimized:
             if not isinstance(expression, exp.Query):
                 raise SQLMeshError(f"Expected a Query but got: {expression}")
