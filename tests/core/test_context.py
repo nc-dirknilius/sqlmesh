@@ -1,9 +1,11 @@
+import gc
 import json
 import logging
 import os
 import pathlib
 import typing as t
 import re
+import weakref
 from datetime import date, timedelta, datetime
 from tempfile import TemporaryDirectory
 from unittest.mock import ANY, PropertyMock, call, patch
@@ -35,7 +37,7 @@ from sqlmesh.core.config import (
     RenderConfig,
     SnowflakeConnectionConfig,
 )
-from sqlmesh.core.context import Context
+from sqlmesh.core.context import Context, _freeze_survivors
 from sqlmesh.core.console import create_console, get_console
 from sqlmesh.core.dialect import parse, schema_
 from sqlmesh.core.engine_adapter.duckdb import DuckDBEngineAdapter
@@ -387,6 +389,56 @@ def test_render_only_creates_snapshots_for_upstream_models(sushi_context: Contex
     }
     assert model.fqn in requested_names
     assert requested_names == upstream_fqns
+
+
+def test_load_freezes_loaded_project(tmp_path: pathlib.Path) -> None:
+    init_example_project(tmp_path, engine_type="duckdb")
+    try:
+        context = Context(paths=tmp_path)
+        model = context.get_model("sqlmesh_example.full_model")
+
+        # Frozen objects are in the permanent generation, which collections skip.
+        assert gc.get_freeze_count() > 0
+        assert not any(obj is model for obj in gc.get_objects())
+        assert _freeze_survivors not in gc.callbacks
+
+        # A reload replaces the project without keeping the old one alive.
+        old_model = weakref.ref(model)
+        del model
+        context.load()
+        gc.collect()
+        assert old_model() is None
+        assert context.get_model("sqlmesh_example.full_model") is not None
+        assert gc.get_freeze_count() > 0
+    finally:
+        gc.unfreeze()
+
+
+def test_load_leaves_disabled_gc_untouched(tmp_path: pathlib.Path, mocker: MockerFixture) -> None:
+    init_example_project(tmp_path, engine_type="duckdb")
+    freeze = mocker.patch("gc.freeze")
+
+    gc.disable()
+    try:
+        Context(paths=tmp_path)
+    finally:
+        gc.enable()
+
+    freeze.assert_not_called()
+
+
+def test_freeze_survivors_freezes_every_fourth_full_collection(mocker: MockerFixture) -> None:
+    freeze = mocker.patch("gc.freeze")
+    mocker.patch("sqlmesh.core.context._full_collections", 0)
+
+    for _ in range(3):
+        _freeze_survivors("stop", {"generation": 2})
+    _freeze_survivors("start", {"generation": 2})
+    _freeze_survivors("stop", {"generation": 1})
+    freeze.assert_not_called()
+
+    _freeze_survivors("stop", {"generation": 2})
+    freeze.assert_called_once_with()
 
 
 def test_render_only_loads_upstream_model_files(tmp_path: pathlib.Path) -> None:

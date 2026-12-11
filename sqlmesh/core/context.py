@@ -35,12 +35,14 @@ from __future__ import annotations
 
 import abc
 import collections
+import gc
 import logging
 import os.path
 import sys
 import time
 import traceback
 import typing as t
+from contextlib import contextmanager
 from functools import cached_property
 from io import StringIO
 from itertools import chain
@@ -164,6 +166,57 @@ if t.TYPE_CHECKING:
     NodeOrSnapshot = t.Union[str, Model, StandaloneAudit, Snapshot]
 
 logger = logging.getLogger(__name__)
+
+_FULL_COLLECTIONS_PER_FREEZE = 4
+_full_collections = 0
+
+
+def _freeze_survivors(phase: str, info: t.Dict[str, t.Any]) -> None:
+    """Freezes the survivors of every fourth full collection (a `gc.callbacks` hook)."""
+    global _full_collections
+    if phase == "stop" and info["generation"] == 2:
+        _full_collections += 1
+        if _full_collections % _FULL_COLLECTIONS_PER_FREEZE == 0:
+            gc.freeze()
+
+
+@contextmanager
+def _gc_frozen_project() -> t.Iterator[None]:
+    """Keeps the cyclic garbage collector from re-walking a project while and after it loads.
+
+    A loaded project is a graph of millions of long-lived objects (mostly parsed and optimized
+    query ASTs). Every collection of the oldest generation walks the whole graph built so far,
+    which roughly doubles the load time, and the collections at interpreter exit walk it again.
+
+    While loading, the survivors of every fourth full collection are frozen (moved to the
+    permanent generation), so each object is walked a bounded number of times while short-lived
+    garbage is still collected. Freezing after every full collection would also freeze more
+    in-flight temporaries, which then could no longer be collected. Pausing the collector instead
+    would be as fast but doubles the peak memory of a load. After the load everything is frozen,
+    so later collections and processes forked afterwards skip the project; those processes also
+    keep sharing its memory pages instead of copying them when the collector writes object headers.
+
+    When objects were frozen before, e.g. by a previous load, everything is unfrozen and collected
+    once at the end, so reloading a context in the same process (tests, the LSP) does not keep the
+    project it replaced alive.
+
+    Nested loads and callers that disabled the collector are left untouched.
+    """
+    if not gc.isenabled() or _freeze_survivors in gc.callbacks:
+        yield
+        return
+    # The project being replaced is still referenced while the new one loads, so it can only be
+    # collected afterwards.
+    collect_frozen = gc.get_freeze_count() > 0
+    gc.callbacks.append(_freeze_survivors)
+    try:
+        yield
+    finally:
+        gc.callbacks.remove(_freeze_survivors)
+        if collect_frozen:
+            gc.unfreeze()
+            gc.collect()
+        gc.freeze()
 
 
 class BaseContext(abc.ABC):
@@ -658,6 +711,9 @@ class GenericContext(BaseContext, t.Generic[C]):
     ) -> GenericContext[C]:
         """Load files in the context's path, optionally scoped to specific models.
 
+        The cyclic garbage collector does not re-walk the project while it loads, and the loaded
+        objects are frozen afterwards (see `_gc_frozen_project`).
+
         Args:
             update_schemas: Whether to update model schemas and validate model definitions.
             model_fqns: If provided with ``use_project_index=True``, only the selected models
@@ -668,6 +724,21 @@ class GenericContext(BaseContext, t.Generic[C]):
             model_paths: Resolved model file paths to select models with, in addition to
                 ``model_fqns``.
         """
+        with _gc_frozen_project():
+            return self._load(
+                update_schemas=update_schemas,
+                model_fqns=model_fqns,
+                use_project_index=use_project_index,
+                model_paths=model_paths,
+            )
+
+    def _load(
+        self,
+        update_schemas: bool = True,
+        model_fqns: t.Optional[t.Set[str]] = None,
+        use_project_index: bool = False,
+        model_paths: t.Optional[t.Set[Path]] = None,
+    ) -> GenericContext[C]:
         load_start_ts = time.perf_counter()
 
         loaded_projects = [
