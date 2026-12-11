@@ -53,6 +53,7 @@ from sqlmesh.core.model import (
     SqlModel,
     TimeColumn,
     ExternalKind,
+    ExternalModel,
     ViewKind,
     EmbeddedKind,
     SCDType2ByTimeKind,
@@ -13570,6 +13571,47 @@ def test_external_model_does_not_inherit_model_defaults_gateway() -> None:
 
     assert default_external_model.gateway is None
     assert explicit_external_model.gateway == "source_gateway"
+
+
+def test_external_model_does_not_inherit_model_defaults_statements() -> None:
+    defaults = ModelDefaultsConfig(
+        dialect="duckdb",
+        pre_statements=["SET memory_limit = '10GB'"],
+        post_statements=["ANALYZE @this_model"],
+        on_virtual_update=["GRANT SELECT ON @this_model TO ROLE reader"],
+    ).dict()
+
+    external_model = create_external_model(
+        "source_schema.source", columns={"id": "int"}, defaults=defaults
+    )
+    assert external_model.pre_statements == []
+    assert external_model.post_statements == []
+    assert external_model.on_virtual_update == []
+
+    # Models that are evaluated still inherit the default statements.
+    sql_model = create_sql_model("db.model", parse_one("SELECT 1 AS id"), defaults=defaults)
+    assert [s.sql() for s in sql_model.pre_statements] == ["SET memory_limit = '10GB'"]
+    assert [s.sql() for s in sql_model.post_statements] == ["ANALYZE @this_model"]
+    assert [s.sql() for s in sql_model.on_virtual_update] == [
+        "GRANT SELECT ON @this_model TO ROLE reader"
+    ]
+
+
+def test_external_model_ignores_changed_model_defaults_statements() -> None:
+    # External models are built without project macros, so these macros cannot be rendered.
+    def external_model(post_statement: str) -> ExternalModel:
+        return create_external_model(
+            "source_schema.source",
+            columns={"id": "int"},
+            defaults={"pre_statements": ["@query_group()"], "post_statements": [post_statement]},
+        )
+
+    previous = external_model("@analyze_this_model()")
+    current = external_model("@analyze_this_model(skip_python := TRUE)")
+
+    assert current.data_hash == previous.data_hash
+    assert current.metadata_hash == previous.metadata_hash
+    assert not current.is_metadata_only_change(previous)
 
 
 def test_no_gateway_uses_global_default_catalog():

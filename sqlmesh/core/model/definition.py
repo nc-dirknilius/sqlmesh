@@ -2614,6 +2614,11 @@ def _create_model(
         # external_models.yaml, so it must remain explicit rather than inheriting the
         # gateway used to execute managed models in the project.
         defaults.pop("gateway", None)
+        # External models are never evaluated, so default statements never run on them. They
+        # are also built without project macros, so a macro call in such a statement cannot be
+        # rendered, e.g. when the metadata-only-change check compares two external models.
+        for statement_field in ("pre_statements", "post_statements", "on_virtual_update"):
+            defaults.pop(statement_field, None)
     if not issubclass(klass, SqlModel):
         defaults.pop("optimize_query", None)
 
