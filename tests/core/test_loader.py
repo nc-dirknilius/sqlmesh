@@ -1,9 +1,26 @@
-import pytest
+import os
+import time
+import typing as t
 from pathlib import Path
+
+import pytest
+from pytest_mock.plugin import MockerFixture
+
 from sqlmesh.cli.project_init import init_example_project
+from sqlmesh.core import constants as c
 from sqlmesh.core.config import Config, ModelDefaultsConfig
 from sqlmesh.core.context import Context
+from sqlmesh.core.loader import SqlMeshLoader
 from sqlmesh.utils.errors import ConfigError
+
+MACRO = """
+from sqlmesh import macro
+
+
+@macro()
+def one(evaluator):
+    return 1
+"""
 
 
 @pytest.fixture
@@ -228,3 +245,87 @@ def test_find_model_test_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert loader.find_model_test_file(tests_path / "fixture.yaml") is None
     assert loader.find_model_test_file(tests_path / "test_missing.yaml") is None
     assert loader.find_model_test_file(tmp_path / "models" / "full_model.sql") is None
+
+
+def _load_model_cache_hits(context: Context, mocker: MockerFixture) -> t.Dict[str, bool]:
+    """Loads the context and returns, per SQL model file, whether its models came from the cache.
+
+    Seed models are not cached, so only the example project's other SQL models are reported.
+    """
+    get = mocker.spy(SqlMeshLoader._Cache, "get")
+    context.load()
+    mocker.stop(get)
+    hits: t.Dict[str, bool] = {}
+    for call, models in zip(get.call_args_list, get.spy_return_list):
+        # A model file that missed is read from the cache again after it was loaded.
+        hits.setdefault(call.args[1].name, bool(models))
+    return {name: hits[name] for name in ("full_model.sql", "incremental_model.sql")}
+
+
+def _write_preserving_mtime(path: Path, content: str) -> None:
+    stat = path.stat()
+    path.write_text(content)
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
+def test_model_cache_survives_modification_time_changes(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    init_example_project(tmp_path, engine_type="duckdb")
+    Context(paths=tmp_path)
+
+    # A fresh checkout gives every file a new modification time.
+    later = time.time() + 60
+    for path in tmp_path.rglob("*"):
+        if path.is_file() and c.CACHE not in path.relative_to(tmp_path).parts:
+            os.utime(path, (later, later))
+
+    assert _load_model_cache_hits(Context(paths=tmp_path, load=False), mocker) == {
+        "full_model.sql": True,
+        "incremental_model.sql": True,
+    }
+
+
+def test_model_cache_misses_only_changed_model(tmp_path: Path, mocker: MockerFixture) -> None:
+    init_example_project(tmp_path, engine_type="duckdb")
+    Context(paths=tmp_path)
+
+    full_model = tmp_path / "models" / "full_model.sql"
+    _write_preserving_mtime(full_model, full_model.read_text() + "\n-- changed\n")
+
+    assert _load_model_cache_hits(Context(paths=tmp_path, load=False), mocker) == {
+        "full_model.sql": False,
+        "incremental_model.sql": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "change_dependency",
+    [
+        lambda root: _write_preserving_mtime(
+            root / "macros" / "my_macro.py", MACRO.replace("1", "2")
+        ),
+        lambda root: (root / "macros" / "my_macro.py").unlink(),
+        lambda root: _write_preserving_mtime(
+            root / "audits" / "assert_positive_order_ids.sql",
+            (root / "audits" / "assert_positive_order_ids.sql").read_text() + "\n-- changed\n",
+        ),
+        lambda root: _write_preserving_mtime(
+            root / "config.yaml", (root / "config.yaml").read_text() + "\n# changed\n"
+        ),
+    ],
+    ids=["edit_macro", "delete_macro", "edit_audit", "edit_config"],
+)
+def test_model_cache_is_invalidated_by_dependency_changes(
+    tmp_path: Path, mocker: MockerFixture, change_dependency: t.Callable[[Path], None]
+) -> None:
+    init_example_project(tmp_path, engine_type="duckdb")
+    (tmp_path / "macros" / "my_macro.py").write_text(MACRO)
+    Context(paths=tmp_path)
+
+    change_dependency(tmp_path)
+
+    assert _load_model_cache_hits(Context(paths=tmp_path, load=False), mocker) == {
+        "full_model.sql": False,
+        "incremental_model.sql": False,
+    }

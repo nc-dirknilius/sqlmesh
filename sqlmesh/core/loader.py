@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import glob
+import hashlib
 import itertools
 import json
 import linecache
@@ -40,7 +41,7 @@ from sqlmesh.core.signal import signal
 from sqlmesh.core.test import ModelTestMetadata
 from sqlmesh.utils import UniqueKeyDict, sys_path
 from sqlmesh.utils.errors import ConfigError
-from sqlmesh.utils.hashing import crc32
+from sqlmesh.utils.hashing import crc32, md5
 from sqlmesh.utils.jinja import JinjaMacroRegistry, MacroExtractor
 from sqlmesh.utils.metaprogramming import import_python_file
 from sqlmesh.utils.pydantic import validation_error_message
@@ -1138,6 +1139,9 @@ class SqlMeshLoader(Loader):
             self._loader = loader
             self.config_path = config_path
             self._model_cache = ModelCache(self._loader.context.cache_dir)
+            # Computed in the parent before model files are loaded in forked workers.
+            self._file_hashes: t.Dict[Path, str] = {}
+            self._dependencies_hash_value: t.Optional[str] = None
 
         def get_or_load_models(
             self, target_path: Path, loader: t.Callable[[], t.List[Model]]
@@ -1176,18 +1180,45 @@ class SqlMeshLoader(Loader):
                 target_path.suffix, ""
             )
 
+        def _file_hash(self, path: Path) -> str:
+            file_hash = self._file_hashes.get(path)
+            if file_hash is None:
+                file_hash = self._file_hashes[path] = hashlib.md5(path.read_bytes()).hexdigest()
+            return file_hash
+
+        def _dependencies_hash(self) -> str:
+            """Hashes the content of the macro, signal, audit and config files models depend on.
+
+            Entries are keyed on file content rather than modification times, so that a cache
+            restored into a fresh checkout, where every file has a new modification time, stays
+            valid. These files are loaded before the models, so they are all tracked by now.
+            """
+            if self._dependencies_hash_value is None:
+                dependency_dirs = [self.config_path / d for d in (c.MACROS, c.SIGNALS, c.AUDITS)]
+                config_dirs = (self.config_path, c.SQLMESH_PATH)
+
+                def is_dependency(path: Path) -> bool:
+                    if path.parent in config_dirs and path.name.startswith("config."):
+                        return True
+                    return any(path.is_relative_to(d) for d in dependency_dirs)
+
+                def label(path: Path) -> str:
+                    # Project-relative, so the cache stays valid when the project moves.
+                    if path.is_relative_to(self.config_path):
+                        return path.relative_to(self.config_path).as_posix()
+                    return path.as_posix()
+
+                self._dependencies_hash_value = md5(
+                    f"{label(path)}:{self._file_hash(path)}"
+                    for path in sorted(self._loader._path_mtimes)
+                    if is_dependency(path)
+                )
+            return self._dependencies_hash_value
+
         def _model_cache_entry_id(self, model_path: Path) -> str:
-            mtimes = [
-                self._loader._path_mtimes[model_path],
-                self._loader._macros_max_mtime,
-                self._loader._signals_max_mtime,
-                self._loader._audits_max_mtime,
-                self._loader._config_mtimes.get(self.config_path),
-                self._loader._config_mtimes.get(c.SQLMESH_PATH),
-            ]
             return "__".join(
                 [
-                    str(max(m for m in mtimes if m is not None)),
+                    md5([self._file_hash(model_path), self._dependencies_hash()]),
                     self._loader.config.fingerprint,
                     # default catalog can change outside sqlmesh (e.g., DB user's
                     # default catalog), and it is retained in cached model's fully
