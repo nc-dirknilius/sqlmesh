@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import glob
+import hashlib
 import itertools
 import json
 import linecache
@@ -45,7 +46,8 @@ from sqlmesh.utils.jinja import JinjaMacroRegistry, MacroExtractor
 from sqlmesh.utils.metaprogramming import import_python_file
 from sqlmesh.utils.pydantic import validation_error_message
 from sqlmesh.utils.process import create_process_pool_executor
-from sqlmesh.utils.yaml import YAML, load as yaml_load
+from sqlmesh.utils.cache import FileCache
+from sqlmesh.utils.yaml import YAML, load as yaml_load, render as render_yaml
 
 
 if t.TYPE_CHECKING:
@@ -141,6 +143,24 @@ def load_sql_models(path: Path) -> t.List[Model]:
     models = load_sql_based_models(expressions, path=Path(path).absolute(), **_defaults)
 
     return [] if _cache.put(models, path) else models
+
+
+# Only a test file that contains one of these is rendered with Jinja before it is parsed.
+_JINJA_MARKERS = ("{{", "{%", "{#")
+_model_test_cache: t.Optional[FileCache[t.Dict[str, t.Any]]] = None
+
+
+def _init_model_test_cache(cache: FileCache[t.Dict[str, t.Any]]) -> None:
+    global _model_test_cache
+    _model_test_cache = cache
+
+
+def _parse_model_test_file(source: str, entry_id: str) -> t.Dict[str, t.Any]:
+    """Parses the rendered YAML of a test file and stores the result in the cache."""
+    contents = yaml_load(source, render_jinja=False)
+    if _model_test_cache is not None:
+        _model_test_cache.put("model_test", entry_id, value=contents)
+    return contents
 
 
 def get_variables(gateway_name: t.Optional[str] = None) -> t.Dict[str, t.Any]:
@@ -1063,25 +1083,62 @@ class SqlMeshLoader(Loader):
 
         return RuleSet(user_rules.values())
 
-    def _load_model_test_file(self, path: Path) -> dict[str, ModelTestMetadata]:
-        """Load a single model test file."""
-        model_test_metadata = {}
-
+    def _render_model_test_file(self, path: Path) -> str:
+        """Reads a test file and renders its Jinja, which only a file with Jinja syntax needs."""
         with open(path, "r", encoding="utf-8") as file:
             source = file.read()
-            # If the user has specified a quoted/escaped gateway (e.g. "gateway: 'ma\tin'"), we need to
-            # parse it as YAML to match the gateway name stored in the config
-            gateway_line = GATEWAY_PATTERN.search(source)
-            gateway = YAML().load(gateway_line.group(0))["gateway"] if gateway_line else None
+        if not any(marker in source for marker in _JINJA_MARKERS):
+            return source
+        # If the user has specified a quoted/escaped gateway (e.g. "gateway: 'ma\tin'"), we need to
+        # parse it as YAML to match the gateway name stored in the config
+        gateway_line = GATEWAY_PATTERN.search(source)
+        gateway = YAML().load(gateway_line.group(0))["gateway"] if gateway_line else None
+        return render_yaml(source, get_variables(gateway))
 
-        contents = yaml_load(source, variables=get_variables(gateway))
+    def _load_model_test_files(self, paths: t.List[Path]) -> t.List[ModelTestMetadata]:
+        """Loads model test files, taking each parsed file from the cache when it is unchanged.
 
-        for test_name, value in contents.items():
-            model_test_metadata[test_name] = ModelTestMetadata(
-                path=path, test_name=test_name, body=value
-            )
+        Parsing the YAML of a large test suite can take minutes, so the parsed contents of each
+        file are cached under the hash of its rendered text. The files that miss the cache are
+        parsed in forked processes, the largest first.
+        """
+        cache: FileCache[t.Dict[str, t.Any]] = FileCache(
+            self.context.cache_dir, prefix="model_tests"
+        )
+        contents: t.Dict[Path, t.Dict[str, t.Any]] = {}
+        misses: t.List[t.Tuple[Path, str, str]] = []
+        for path in paths:
+            source = self._render_model_test_file(path)
+            entry_id = hashlib.sha256(source.encode("utf-8")).hexdigest()
+            cached = cache.get("model_test", entry_id)
+            if cached is None:
+                misses.append((path, source, entry_id))
+            else:
+                contents[path] = cached
 
-        return model_test_metadata
+        misses.sort(key=lambda miss: len(miss[1]), reverse=True)
+        if len(misses) > 1 and c.MAX_FORK_WORKERS != 1:
+            with create_process_pool_executor(
+                initializer=_init_model_test_cache,
+                initargs=(cache,),
+                max_workers=c.MAX_FORK_WORKERS,
+            ) as pool:
+                futures = [
+                    (path, pool.submit(_parse_model_test_file, source, entry_id))
+                    for path, source, entry_id in misses
+                ]
+                for path, future in futures:
+                    contents[path] = future.result()
+        else:
+            _init_model_test_cache(cache)
+            for path, source, entry_id in misses:
+                contents[path] = _parse_model_test_file(source, entry_id)
+
+        return [
+            ModelTestMetadata(path=path, test_name=test_name, body=value)
+            for path in paths
+            for test_name, value in contents[path].items()
+        ]
 
     def load_model_tests(self) -> t.List[ModelTestMetadata]:
         """Loads YAML-based model tests"""
@@ -1089,14 +1146,18 @@ class SqlMeshLoader(Loader):
 
         search_path = Path(self.config_path) / c.TESTS
 
-        for yaml_file in itertools.chain(
-            search_path.glob("**/test*.yaml"),
-            search_path.glob("**/test*.yml"),
-        ):
-            if self._is_ignored_model_test_file(yaml_file):
-                continue
-
-            test_meta_list.extend(self._load_model_test_file(yaml_file).values())
+        test_meta_list.extend(
+            self._load_model_test_files(
+                [
+                    yaml_file
+                    for yaml_file in itertools.chain(
+                        search_path.glob("**/test*.yaml"),
+                        search_path.glob("**/test*.yml"),
+                    )
+                    if not self._is_ignored_model_test_file(yaml_file)
+                ]
+            )
+        )
 
         return test_meta_list
 
@@ -1116,7 +1177,7 @@ class SqlMeshLoader(Loader):
         ):
             return None
 
-        return list(self._load_model_test_file(yaml_file).values())
+        return self._load_model_test_files([yaml_file])
 
     def _is_ignored_model_test_file(self, path: Path) -> bool:
         return any(

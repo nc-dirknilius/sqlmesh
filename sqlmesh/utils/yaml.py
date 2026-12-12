@@ -50,6 +50,16 @@ class SafeConstructorOverride(SafeConstructor):
         return True
 
 
+def render(source: str, variables: t.Optional[t.Dict[str, t.Any]] = None) -> str:
+    """Renders the Jinja in a YAML source, as `load` does before parsing it."""
+    return ENVIRONMENT.from_string(source).render(
+        {
+            **JINJA_METHODS,
+            VAR: create_var(variables or {}),
+        }
+    )
+
+
 def load(
     source: str | Path,
     raise_if_empty: bool = True,
@@ -67,12 +77,7 @@ def load(
             source = file.read()
 
     if render_jinja:
-        source = ENVIRONMENT.from_string(source).render(
-            {
-                **JINJA_METHODS,
-                VAR: create_var(variables or {}),
-            }
-        )
+        source = render(source, variables)
 
     yaml = YAML()
     if allow_duplicate_keys and keep_last_duplicate_key:

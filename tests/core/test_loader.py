@@ -1,9 +1,15 @@
+import os
+import typing as t
+
 import pytest
 from pathlib import Path
+
+import sqlmesh.core.loader
 from sqlmesh.cli.project_init import init_example_project
 from sqlmesh.core.config import Config, ModelDefaultsConfig
 from sqlmesh.core.context import Context
 from sqlmesh.utils.errors import ConfigError
+from sqlmesh.utils.process import SynchronousPoolExecutor
 
 
 @pytest.fixture
@@ -201,3 +207,97 @@ def my_model(context, **kwargs):
     assert model.description == "model_payload_a"
     path_b.write_text(model_payload_b)
     context.load()  # raise no error to duplicate key if the functions are identical (by registry class_method)
+
+
+def _write_model_test_project(path: Path, tests: t.Dict[str, str]) -> Config:
+    (path / "models").mkdir(exist_ok=True)
+    (path / "models" / "a.sql").write_text("MODEL (name db.a, kind FULL); SELECT 1 AS x")
+    (path / "tests").mkdir(exist_ok=True)
+    for name, source in tests.items():
+        (path / "tests" / name).write_text(source)
+    return Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
+
+
+def _model_test(name: str, x: str, padding: int = 0) -> str:
+    return f"{name}:\n  model: db.a\n  description: '{'.' * padding}'\n  outputs:\n    query:\n      rows:\n        - x: {x}\n"
+
+
+def _model_test_bodies(context: Context) -> t.Dict[str, t.Any]:
+    return {metadata.test_name: metadata.body for metadata in context._model_test_metadata}
+
+
+def test_model_tests_are_parsed_once_per_content(tmp_path: Path, mocker) -> None:
+    config = _write_model_test_project(
+        tmp_path,
+        {"test_a.yaml": _model_test("test_a", "1"), "test_b.yaml": _model_test("test_b", "1")},
+    )
+    parse = mocker.spy(sqlmesh.core.loader, "_parse_model_test_file")
+
+    bodies = _model_test_bodies(Context(paths=tmp_path, config=config))
+    assert parse.call_count == 2
+    assert bodies["test_a"]["outputs"]["query"]["rows"] == [{"x": 1}]
+
+    # An unchanged file is read from the cache, also when its modification time changes
+    os.utime(tmp_path / "tests" / "test_a.yaml", (0, 0))
+    assert _model_test_bodies(Context(paths=tmp_path, config=config)) == bodies
+    assert parse.call_count == 2
+
+    # A changed file is parsed again, the others are not
+    (tmp_path / "tests" / "test_b.yaml").write_text(_model_test("test_b", "2"))
+    bodies = _model_test_bodies(Context(paths=tmp_path, config=config))
+    assert parse.call_count == 3
+    assert bodies["test_b"]["outputs"]["query"]["rows"] == [{"x": 2}]
+
+
+def test_model_tests_render_jinja_before_caching(tmp_path: Path, mocker) -> None:
+    config = _write_model_test_project(
+        tmp_path,
+        {
+            "test_a.yaml": _model_test("test_a", "{{ var('expected') }}"),
+            "test_b.yaml": _model_test("test_b", "1"),
+        },
+    )
+    render = mocker.spy(sqlmesh.core.loader, "render_yaml")
+    parse = mocker.spy(sqlmesh.core.loader, "_parse_model_test_file")
+
+    context = Context(paths=tmp_path, config=config.update_with(Config(variables={"expected": 5})))
+    assert _model_test_bodies(context)["test_a"]["outputs"]["query"]["rows"] == [{"x": 5}]
+    # Only the file with Jinja syntax is rendered
+    assert render.call_count == 1
+    assert parse.call_count == 2
+
+    # The cache is keyed on the rendered text, so a different variable value is parsed again
+    context = Context(paths=tmp_path, config=config.update_with(Config(variables={"expected": 6})))
+    assert _model_test_bodies(context)["test_a"]["outputs"]["query"]["rows"] == [{"x": 6}]
+    assert parse.call_count == 3
+
+
+def test_model_tests_are_parsed_in_processes(tmp_path: Path, mocker) -> None:
+    tests = {
+        "test_a.yaml": _model_test("test_a", "1", padding=10),
+        "test_b.yaml": _model_test("test_b", "1", padding=1000),
+        "test_c.yaml": _model_test("test_c", "1", padding=100),
+    }
+    config = _write_model_test_project(tmp_path, tests)
+    expected = Context(
+        paths=tmp_path, config=config.update_with(Config(cache_dir=str(tmp_path / "in_process")))
+    )._model_test_metadata
+
+    mocker.patch("sqlmesh.core.constants.MAX_FORK_WORKERS", 2)
+    pool = mocker.patch(
+        "sqlmesh.core.loader.create_process_pool_executor", side_effect=SynchronousPoolExecutor
+    )
+    parse = mocker.spy(sqlmesh.core.loader, "_parse_model_test_file")
+    context = Context(paths=tmp_path, config=config)
+
+    assert pool.call_args.kwargs["max_workers"] == 2
+    # The largest file is submitted first
+    assert [call.args[0] for call in parse.call_args_list] == sorted(
+        tests.values(), key=len, reverse=True
+    )
+    assert [(m.path, m.test_name, m.body) for m in context._model_test_metadata] == [
+        (m.path, m.test_name, m.body) for m in expected
+    ]
+    # The workers store the parsed files in the cache
+    Context(paths=tmp_path, config=config)
+    assert parse.call_count == len(tests)
